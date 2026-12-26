@@ -1,0 +1,33 @@
+name: import-source
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and unpack source
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/src.zip "https://aka.doubaocdn.com/s/gLZUR86Vvy"
+          ls -l /tmp/src.zip
+          mkdir -p /tmp/src
+          unzip -q -o /tmp/src.zip -d /tmp/src
+          cp -a /tmp/src/. .
+          rm -rf .github
+          ls -la
+
+      - name: Commit and push
+        run: |
+          git config user.name "furry2077"
+          git config user.email "furry2077@users.noreply.github.com"
+          git add -A
+          git commit -m "OpenCraft Launcher 1.17 源码" || echo "nothing to commit"
+          git push
