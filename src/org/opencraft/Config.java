@@ -23,6 +23,16 @@ public final class Config {
     public String language = "zh_cn";       // 默认游戏语言（写 options.txt）
     public String updateUrl = Updater.DEFAULT_URL;  // 云端推送站点
     public boolean autoUpdate = true;               // 启动时自动查代号码
+
+    // ---- 关闭行为：ask 每次问 / exit 直接退 / tray 藏到小托盘 ----
+    public String closeAction = "ask";
+    // ---- 静默下载：关掉游戏后在后台把更新下完，不弹窗打扰 ----
+    public boolean silentDownload = false;
+    // ---- 下载方式（二选一）：chunk 分块 / parallel 多线程 ----
+    public String downloadMode = "chunk";
+    public int chunkMb = 20;        // 分块模式：每块多少 MB（1-64）
+    public int parallelLines = 4;   // 多线程模式：并行几条线（1-16）
+    public boolean autoTune = true; // 每次启动按网卡/性能自动推荐并写回上面三项
     public String playerName = "Player";
     public String lastVersion = "";
 
@@ -115,6 +125,12 @@ public final class Config {
             c.language = p.getProperty("language", "zh_cn");
             c.updateUrl = p.getProperty("updateUrl", Updater.DEFAULT_URL);
             c.autoUpdate = Boolean.parseBoolean(p.getProperty("autoUpdate", "true"));
+            c.closeAction = p.getProperty("closeAction", "ask");
+            c.silentDownload = Boolean.parseBoolean(p.getProperty("silentDownload", "false"));
+            c.downloadMode = p.getProperty("downloadMode", "chunk");
+            c.chunkMb = intOr(p.getProperty("chunkMb"), 20);
+            c.parallelLines = intOr(p.getProperty("parallelLines"), 4);
+            c.autoTune = Boolean.parseBoolean(p.getProperty("autoTune", "true"));
             c.playerName = p.getProperty("playerName", "Player");
             c.lastVersion = p.getProperty("lastVersion", "");
             c.glassEnabled = Boolean.parseBoolean(p.getProperty("glassEnabled", "true"));
@@ -161,6 +177,12 @@ public final class Config {
             p.setProperty("language", language == null ? "zh_cn" : language);
             p.setProperty("updateUrl", updateUrl == null || updateUrl.trim().isEmpty() ? Updater.DEFAULT_URL : updateUrl.trim());
             p.setProperty("autoUpdate", String.valueOf(autoUpdate));
+            p.setProperty("closeAction", closeAction == null || closeAction.trim().isEmpty() ? "ask" : closeAction.trim());
+            p.setProperty("silentDownload", String.valueOf(silentDownload));
+            p.setProperty("downloadMode", "parallel".equalsIgnoreCase(downloadMode) ? "parallel" : "chunk");
+            p.setProperty("chunkMb", String.valueOf(Math.max(1, Math.min(64, chunkMb))));
+            p.setProperty("parallelLines", String.valueOf(Math.max(1, Math.min(16, parallelLines))));
+            p.setProperty("autoTune", String.valueOf(autoTune));
             p.setProperty("playerName", playerName == null ? "Player" : playerName);
             p.setProperty("lastVersion", lastVersion == null ? "" : lastVersion);
             p.setProperty("glassEnabled", String.valueOf(glassEnabled));

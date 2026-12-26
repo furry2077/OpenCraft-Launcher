@@ -3,10 +3,12 @@ package org.opencraft.ui;
 import org.opencraft.Config;
 import org.opencraft.ConnectorSupport;
 import org.opencraft.ContentType;
+import org.opencraft.Downloader;
 import org.opencraft.FabricSupport;
 import org.opencraft.JavaLocator;
 import org.opencraft.CurseForge;
 import org.opencraft.Icons;
+import org.opencraft.NetProbe;
 import org.opencraft.Updater;
 import org.opencraft.LaunchBuilder;
 import org.opencraft.LoaderInstaller;
@@ -132,6 +134,7 @@ public final class MainWindow extends JFrame {
     private final JLabel versionTitle = new JLabel("未选择版本");
     private final JLabel versionSub = new JLabel(" ");
     private final JProgressBar bar = new JProgressBar(0, 100);
+    private javax.swing.Timer dlWatch;
     private final GlowButton launchBtn = new GlowButton("启动游戏");
     private final JLabel playerLabel = new JLabel();
 
@@ -141,6 +144,14 @@ public final class MainWindow extends JFrame {
     private JTextField updateUrlField;
     private JCheckBox autoUpdateChk;
     private JLabel buildLabel;
+
+    // ---- 窗口与后台下载 ----
+    private JComboBox<String> closeBox;
+    private JCheckBox silentChk, autoTuneChk;
+    private JComboBox<String> dlModeBox;
+    private JSpinner chunkSpin, lineSpin;
+    private JLabel netInfoLabel;
+    private volatile boolean silentBusy;
 
     // ----「显示」页控件 ----
     private BgPanel bgPanel;
@@ -167,7 +178,13 @@ public final class MainWindow extends JFrame {
         }
 
         setTitle("OpenCraft Launcher");
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                requestClose();
+            }
+        });
         setSize(1120, 720);
         setMinimumSize(new Dimension(940, 580));
         try {
@@ -186,7 +203,7 @@ public final class MainWindow extends JFrame {
         root.add(buildRight(), BorderLayout.EAST);
         root.add(buildStatus(), BorderLayout.SOUTH);
         setContentPane(root);
-        Chrome.decorateFrame(this, "OpenCraft Launcher · v1.17");
+        Chrome.decorateFrame(this, "OpenCraft Launcher · v1.18");
         Glass.setBackdropSource(root);
         applyGlassOpts();
         SwingUtilities.invokeLater(root::reload);
@@ -195,6 +212,9 @@ public final class MainWindow extends JFrame {
         installPackDropTarget();
         if (cfg.autoUpdate) {
             SwingUtilities.invokeLater(this::checkUpdateAsync);
+        }
+        if (cfg.autoTune) {
+            new Thread(this::runAutoTune, "auto-tune").start();
         }
 
         versionList.addListSelectionListener(e -> {
@@ -493,6 +513,10 @@ public final class MainWindow extends JFrame {
         p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
         p.setBorder(new EmptyBorder(10, 6, 6, 6));
 
+        // ---------------- ① 运行环境 ----------------
+        p.add(left(section("① 运行环境", "给游戏分多少内存、用哪个 Java 跑")));
+        p.add(Box.createVerticalStrut(4));
+
         JSpinner mem = new JSpinner(new SpinnerNumberModel(cfg.memoryMb, 512, 32768, 256));
         darkSpinner(mem);
         p.add(row("内存 (MB)", mem));
@@ -525,6 +549,15 @@ public final class MainWindow extends JFrame {
         dark(cfField);
         cfField.setToolTipText("console.curseforge.com 免费申请；留空则只用 Modrinth");
         p.add(row("CurseForge Key", cfField));
+
+        // ---------------- ② 账号与服务 ----------------
+        p.add(Box.createVerticalStrut(18));
+        p.add(left(section("② 账号与服务", "微软登录、离线用户名、模组站点的 Key")));
+        p.add(Box.createVerticalStrut(4));
+
+        JTextField player = new JTextField(cfg.playerName);
+        dark(player);
+        p.add(row("离线用户名", player));
 
         msField = new JTextField(cfg.msClientId);
         dark(msField);
@@ -560,6 +593,11 @@ public final class MainWindow extends JFrame {
             setStatus("已退出微软账号");
         });
 
+        // ---------------- ③ 游戏与版本 ----------------
+        p.add(Box.createVerticalStrut(18));
+        p.add(left(section("③ 游戏与版本", "下载源、性能模式、版本隔离、附加 JVM 参数")));
+        p.add(Box.createVerticalStrut(4));
+
         JComboBox<String> source = new JComboBox<>(new String[]{"BMCLAPI 镜像（推荐国内）", "官方源"});
         source.setSelectedIndex("bmclapi".equals(cfg.source) ? 0 : 1);
         darkCombo(source);
@@ -583,10 +621,6 @@ public final class MainWindow extends JFrame {
         iso.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
         p.add(left(iso));
 
-        JTextField player = new JTextField(cfg.playerName);
-        dark(player);
-        p.add(row("离线用户名", player));
-
         JTextField extra = new JTextField(cfg.extraJvm);
         dark(extra);
         p.add(row("附加 JVM 参数", extra));
@@ -597,19 +631,16 @@ public final class MainWindow extends JFrame {
         dispHint.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
         p.add(dispHint);
 
-        p.add(Box.createVerticalStrut(12));
-        JLabel uh = new JLabel("云端推送更新");
-        uh.setForeground(TEXT);
-        uh.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
-        p.add(left(uh));
-        p.add(Box.createVerticalStrut(2));
+        p.add(Box.createVerticalStrut(18));
+        p.add(left(section("④ 更新与下载", "推送地址、静默下载、分块 / 多线程、网络体检")));
+        p.add(Box.createVerticalStrut(4));
 
         updateUrlField = new JTextField(cfg.updateUrl);
         dark(updateUrlField);
-        updateUrlField.setToolTipText("推送站点地址，例如 https://updates.example.com（静态站点根目录，留空则关闭自动更新）");
+        updateUrlField.setToolTipText("推送站点地址，例如 https://updates.example.com（静态站点根目录，留空则关闭云端更新）");
         p.add(row("推送地址", updateUrlField));
 
-        autoUpdateChk = new JCheckBox("启动时自动检查代号码");
+        autoUpdateChk = new JCheckBox("启动时自动检查新版本");
         Glass.styleCheck(autoUpdateChk);
         autoUpdateChk.setOpaque(false);
         autoUpdateChk.setForeground(TEXT);
@@ -633,11 +664,77 @@ public final class MainWindow extends JFrame {
         });
         p.add(left(checkNow));
 
-        p.add(Box.createVerticalStrut(12));
-        JLabel vh = new JLabel("本版本高级设置");
-        vh.setForeground(TEXT);
-        vh.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
-        p.add(left(vh));
+        JButton cancelDl = flatBtn("取消当前下载（保留进度）");
+        cancelDl.addActionListener(e -> {
+            Updater.cancelActive();
+            appendLog("已请求取消下载：已下的部分会保留，下次接着下");
+            setStatus("已取消下载，进度已保留");
+        });
+        p.add(left(cancelDl));
+
+        silentChk = new JCheckBox("静默下载：游戏退出后在后台自动下载更新");
+        Glass.styleCheck(silentChk);
+        silentChk.setOpaque(false);
+        silentChk.setForeground(TEXT);
+        silentChk.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        silentChk.setSelected(cfg.silentDownload);
+        p.add(left(silentChk));
+
+        autoTuneChk = new JCheckBox("自动优化：每次启动检测网卡与性能，自动选下载参数");
+        Glass.styleCheck(autoTuneChk);
+        autoTuneChk.setOpaque(false);
+        autoTuneChk.setForeground(TEXT);
+        autoTuneChk.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        autoTuneChk.setSelected(cfg.autoTune);
+        p.add(left(autoTuneChk));
+
+        dlModeBox = new JComboBox<>(new String[]{"分块下载（每 N MB 一块，顺序下）", "多线程下载（N 条线并行）"});
+        dlModeBox.setSelectedIndex("parallel".equalsIgnoreCase(cfg.downloadMode) ? 1 : 0);
+        darkCombo(dlModeBox);
+        dlModeBox.setToolTipText("两种只能选一种：分块靠块大小控制节奏，多线程靠线数抢带宽");
+        p.add(row("下载方式", dlModeBox));
+
+        chunkSpin = new JSpinner(new SpinnerNumberModel(Math.max(1, Math.min(64, cfg.chunkMb)), 1, 64, 1));
+        darkSpinner(chunkSpin);
+        p.add(row("每块大小 (MB)", chunkSpin));
+
+        lineSpin = new JSpinner(new SpinnerNumberModel(Math.max(1, Math.min(16, cfg.parallelLines)), 1, 16, 1));
+        darkSpinner(lineSpin);
+        p.add(row("并行线数", lineSpin));
+
+        final Runnable syncDl = () -> {
+            boolean chunk = dlModeBox.getSelectedIndex() == 0;
+            chunkSpin.setEnabled(chunk);
+            lineSpin.setEnabled(!chunk);
+        };
+        dlModeBox.addActionListener(e -> syncDl.run());
+        syncDl.run();
+
+        netInfoLabel = new JLabel();
+        netInfoLabel.setForeground(TEXT_DIM);
+        netInfoLabel.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
+        netInfoLabel.setText(autoTuneText());
+        p.add(left(netInfoLabel));
+
+        JButton reProbe = flatBtn("重新检测（网卡 / 性能）");
+        reProbe.setForeground(GREEN);
+        reProbe.addActionListener(e -> new Thread(this::runAutoTune, "auto-tune-manual").start());
+        p.add(left(reProbe));
+
+        // ---------------- ⑤ 窗口与托盘 ----------------
+        p.add(Box.createVerticalStrut(18));
+        p.add(left(section("⑤ 窗口与托盘", "点右上角那个叉的时候怎么处理")));
+        p.add(Box.createVerticalStrut(4));
+
+        closeBox = new JComboBox<>(new String[]{"每次关闭都问我", "直接彻底关闭", "隐藏到小托盘"});
+        closeBox.setSelectedIndex(closeIndexOf(cfg.closeAction));
+        darkCombo(closeBox);
+        closeBox.setToolTipText("点右上角那个叉的时候怎么办；选后两项就不再弹窗询问");
+        p.add(row("点关闭按钮时", closeBox));
+
+        // ---------------- ⑥ 本版本高级 ----------------
+        p.add(Box.createVerticalStrut(18));
+        p.add(left(section("⑥ 本版本高级", "只作用于当前选中的版本，留空就跟随上面")));
         p.add(Box.createVerticalStrut(2));
         vVersionInfo.setForeground(TEXT_DIM);
         vVersionInfo.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
@@ -681,6 +778,12 @@ public final class MainWindow extends JFrame {
                 cfg.updateUrl = updateUrlField.getText().trim().isEmpty() ? Updater.DEFAULT_URL : updateUrlField.getText().trim();
             }
             if (autoUpdateChk != null) cfg.autoUpdate = autoUpdateChk.isSelected();
+            if (closeBox != null) cfg.closeAction = closeActionOf(closeBox.getSelectedIndex());
+            if (silentChk != null) cfg.silentDownload = silentChk.isSelected();
+            if (autoTuneChk != null) cfg.autoTune = autoTuneChk.isSelected();
+            if (dlModeBox != null) cfg.downloadMode = dlModeBox.getSelectedIndex() == 1 ? "parallel" : "chunk";
+            if (chunkSpin != null) cfg.chunkMb = (Integer) chunkSpin.getValue();
+            if (lineSpin != null) cfg.parallelLines = (Integer) lineSpin.getValue();
             cfg.cfApiKey = cfField == null ? "" : cfField.getText().trim();
             cfg.msClientId = msField == null ? "" : msField.getText().trim();
             cfg.save();
@@ -1035,6 +1138,25 @@ public final class MainWindow extends JFrame {
         l.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
         l.setBorder(new EmptyBorder(0, 0, 2, 0));
         return l;
+    }
+
+    /** 分类标题 + 一行灰色说明，设置页按类别分段用 */
+    private JPanel section(String title, String sub) {
+        JPanel box = new JPanel();
+        box.setOpaque(false);
+        box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
+        box.setAlignmentX(LEFT_ALIGNMENT);
+        box.setBorder(new EmptyBorder(0, 0, 4, 0));
+        JLabel t = new JLabel(title);
+        t.setForeground(TEXT);
+        t.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
+        JLabel s = new JLabel(sub);
+        s.setForeground(TEXT_DIM);
+        s.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
+        s.setBorder(new EmptyBorder(1, 0, 0, 0));
+        box.add(t);
+        box.add(s);
+        return box;
     }
 
     /** 玻璃参数从 cfg 灌进渲染层（启动时和恢复默认时用）。 */
@@ -1708,6 +1830,7 @@ public final class MainWindow extends JFrame {
                 appendLog("游戏已启动，PID " + p.pid());
                 int code = p.waitFor();
                 appendLog("游戏进程退出，退出码 " + code);
+                SwingUtilities.invokeLater(this::maybeSilentUpdate);
             } catch (Exception e) {
                 appendLogAsync("启动失败：" + e.getMessage());
             } finally {
@@ -2107,20 +2230,44 @@ public final class MainWindow extends JFrame {
         darkSpinner(port);
         p.add(row("端口", port));
 
+        JSpinner mem = new JSpinner(new SpinnerNumberModel(2048, 512, 16384, 256));
+        darkSpinner(mem);
+        p.add(row("服务端内存", mem));
+
+        JCheckBox online = new JCheckBox("正版验证 online-mode");
+        Glass.styleCheck(online);
+        online.setOpaque(false);
+        online.setForeground(TEXT);
+        online.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        online.setSelected(true);
+        online.setToolTipText("关掉后离线账号也能进（盗版服）");
+        p.add(left(online));
+
+        JCheckBox agree = new JCheckBox("我已阅读并同意 EULA");
+        Glass.styleCheck(agree);
+        agree.setOpaque(false);
+        agree.setForeground(TEXT);
+        agree.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        agree.setSelected(false);
+        agree.setToolTipText("勾上才会写 eula=true，否则服务端第一次启动会自己退出");
+        p.add(left(agree));
+
         JButton go = flatBtn("下载核心 + 生成启动脚本");
         go.setForeground(GREEN);
         go.addActionListener(e -> {
             String mcId = mc.getText().trim();
             int idx = type.getSelectedIndex();
             String kind = idx == 0 ? "vanilla" : (idx == 1 ? "purpur" : "fabric");
-            installServer(mcId, kind, (Integer) port.getValue());
+            installServer(mcId, kind, (Integer) port.getValue(), (Integer) mem.getValue(),
+                    agree.isSelected(), online.isSelected());
         });
         p.add(left(go));
         p.add(Box.createVerticalStrut(8));
 
         JLabel note = new JLabel("<html><body style='width:198px;color:#8A97A8'>"
-                + "生成内容：server.jar / start.bat / start.sh / server.properties / eula.txt。<br>"
-                + "EULA 默认 eula=false，需你自己改成 true（不能替你同意）。</body></html>");
+                + "生成：server.jar / start.bat / start.sh / server.properties / eula.txt。<br>"
+                + "start.bat 里已写死 Java 绝对路径，PATH 里没有 java 也能双击。<br>"
+                + "不勾 EULA 的话 eula=false，服务端首启会自己退出。</body></html>");
         note.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
         p.add(left(note));
         p.add(Box.createVerticalStrut(10));
@@ -2214,19 +2361,20 @@ public final class MainWindow extends JFrame {
 
     private void refreshBuildLabel() {
         if (buildLabel == null) return;
-        buildLabel.setText("当前代号码 #" + Updater.localBuild(cfg)
+        buildLabel.setText("当前版本 v" + Updater.localVersion(cfg)
                 + "　｜　本小时已检测 " + Updater.checksThisHour(cfg) + "/" + Updater.MAX_CHECKS_PER_HOUR + " 次"
                 + (Updater.hasPendingJar(cfg) ? "　｜　有核心文件待重启替换" : ""));
     }
 
-    /** 后台查代号码；不同就问一句要不要更新 */
+    /** 后台查云端版本号；比本地新就问一句要不要更新 */
     private void checkUpdateAsync() {
         String url = cfg.updateUrl == null || cfg.updateUrl.trim().isEmpty() ? Updater.DEFAULT_URL : cfg.updateUrl.trim();
         if (url.isEmpty()) {
-            setStatus("未配置推送地址，已跳过自动更新");
+            setStatus("未配置推送地址，已跳过云端更新检查");
+            refreshBuildLabel();
             return;
         }
-        int local = Updater.localBuild(cfg);
+        String local = Updater.localVersion(cfg);
         if (!Updater.takeCheckSlot(cfg)) {
             setStatus("本小时检测额度已用完（" + Updater.MAX_CHECKS_PER_HOUR + "/" + Updater.MAX_CHECKS_PER_HOUR + "），下个小时自动恢复");
             appendLog("已跳过本次检测：每小时最多查 " + Updater.MAX_CHECKS_PER_HOUR + " 次，省流量用");
@@ -2235,9 +2383,9 @@ public final class MainWindow extends JFrame {
         }
         setStatus("正在检查云端推送…（本小时第 " + Updater.checksThisHour(cfg) + "/" + Updater.MAX_CHECKS_PER_HOUR + " 次）");
         new Thread(() -> {
-            int remote;
+            String remote;
             try {
-                remote = Updater.fetchRemoteBuild(url);
+                remote = Updater.fetchRemoteVersion(url);
             } catch (Exception e) {
                 SwingUtilities.invokeLater(() -> {
                     setStatus("云端推送未连接（" + url + "）");
@@ -2246,19 +2394,19 @@ public final class MainWindow extends JFrame {
                 return;
             }
             SwingUtilities.invokeLater(() -> {
-                setStatus("云端推送 #" + remote + "（本地 #" + local + "）");
-                if (remote == local) {
-                    appendLog("代号码一致（#" + remote + "），无需更新");
+                setStatus("云端版本 v" + remote + "（本地 v" + local + "）");
+                if (Updater.compareVersion(remote, local) <= 0) {
+                    appendLog("已是最新（v" + local + "），无需更新");
                     refreshBuildLabel();
                     return;
                 }
                 boolean go = Chrome.confirm(this, "发现新版本推送",
-                        "云端代号码 #" + remote + "，本地 #" + local + "。\n\n"
+                        "云端版本 v" + remote + "，本地 v" + local + "。\n\n"
                                 + "只会替换程序文件（jar / 图标 / 资源），\n"
                                 + "已下载的游戏版本、mod、光影、资源包、存档一律不动。\n\n现在更新吗？",
                         "立即更新", "以后再说");
                 if (!go) {
-                    appendLog("本次跳过推送 #" + remote);
+                    appendLog("本次跳过推送 v" + remote);
                     return;
                 }
                 doUpdate(url, remote);
@@ -2266,8 +2414,9 @@ public final class MainWindow extends JFrame {
         }, "update-check").start();
     }
 
-    private void doUpdate(String url, int remote) {
+    private void doUpdate(String url, String remote) {
         setStatus("正在拉取推送包…");
+        SwingUtilities.invokeLater(this::startDlWatch);
         new Thread(() -> {
             try {
                 int staged = Updater.stage(cfg, remote, msg ->
@@ -2275,22 +2424,30 @@ public final class MainWindow extends JFrame {
                 int applied = Updater.applyPending(cfg);
                 boolean jarPending = Updater.hasPendingJar(cfg);
                 SwingUtilities.invokeLater(() -> {
-                    appendLog("更新完成：暂存 " + staged + " 个文件，落地 " + applied + " 个，代号码 → #" + remote);
+                    appendLog("更新完成：暂存 " + staged + " 个文件，落地 " + applied + " 个，版本 → v" + remote);
                     refreshBuildLabel();
-                    setStatus("已更新到 #" + remote);
+                    stopDlWatch();
+                    setStatus("已更新到 v" + remote);
                     if (jarPending) {
                         boolean now = Chrome.confirm(this, "更新已就绪",
                                 "启动器核心文件已就绪，需要重启启动器才能替换。现在重启吗？",
                                 "现在重启", "稍后");
                         if (now) Updater.restart(cfg);
                     } else {
-                        Chrome.info(this, "更新完成", "已更新到代号码 #" + remote + "，无需重启。");
+                        Chrome.info(this, "更新完成", "已更新到 v" + remote + "，无需重启。");
                     }
+                });
+            } catch (Downloader.CancelledException ce) {
+                SwingUtilities.invokeLater(() -> {
+                    stopDlWatch();
+                    appendLog("下载已取消：" + ce.getMessage());
+                    setStatus("下载已取消，进度已保留，下次接着下");
                 });
             } catch (Updater.IntegrityException ie) {
                 boolean first = !Updater.wasIntegrityWarned(cfg);
                 Updater.markIntegrityWarned(cfg);
                 SwingUtilities.invokeLater(() -> {
+                    stopDlWatch();
                     appendLog("校验失败，已中止更新：" + ie.getMessage());
                     setStatus("推送包校验失败");
                     if (first) {
@@ -2304,6 +2461,7 @@ public final class MainWindow extends JFrame {
                 });
             } catch (Exception e) {
                 SwingUtilities.invokeLater(() -> {
+                    stopDlWatch();
                     appendLog("更新失败：" + e.getMessage());
                     setStatus("更新失败");
                     Chrome.info(this, "更新失败", String.valueOf(e.getMessage()));
@@ -2316,7 +2474,235 @@ public final class MainWindow extends JFrame {
         statusLabel.setText(s);
     }
 
-    private void installServer(String mc, String kind, int port) {
+    /** 下载中每 0.4 秒刷一次速度：底栏文字 + 进度条 */
+    private void startDlWatch() {
+        if (dlWatch == null) {
+            dlWatch = new javax.swing.Timer(400, e -> {
+                String s = Updater.dlStat;
+                if (s == null || s.isEmpty()) return;
+                setStatus("下载中　" + s);
+                bar.setIndeterminate(false);
+                bar.setValue(pctOf(s));
+            });
+        }
+        bar.setValue(0);
+        dlWatch.start();
+    }
+
+    private void stopDlWatch() {
+        if (dlWatch != null) dlWatch.stop();
+        bar.setValue(0);
+    }
+
+    /** 从「12.3 MB/s · 45% · …」里抠出 45 */
+    private static int pctOf(String s) {
+        int p = s.indexOf('%');
+        if (p <= 0) return 0;
+        int i = p - 1;
+        while (i >= 0 && Character.isDigit(s.charAt(i))) i--;
+        try {
+            return Integer.parseInt(s.substring(i + 1, p));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    // ---------------- 关闭 / 小托盘 ----------------
+
+    private static int closeIndexOf(String a) {
+        if ("exit".equalsIgnoreCase(a)) return 1;
+        if ("tray".equalsIgnoreCase(a)) return 2;
+        return 0;
+    }
+
+    private static String closeActionOf(int idx) {
+        if (idx == 1) return "exit";
+        if (idx == 2) return "tray";
+        return "ask";
+    }
+
+    /** 点右上角叉：按设置决定询问 / 直接退 / 藏托盘 */
+    private void requestClose() {
+        String act = cfg.closeAction == null ? "ask" : cfg.closeAction.trim().toLowerCase();
+        if ("exit".equals(act)) {
+            quitApp();
+            return;
+        }
+        if ("tray".equals(act)) {
+            hideToTray();
+            return;
+        }
+        int r = askCloseDialog();
+        if (r == 0) quitApp();
+        else if (r == 1) hideToTray();
+    }
+
+    /** 0 = 彻底关闭，1 = 隐藏到小托盘，-1 = 取消 */
+    private int askCloseDialog() {
+        final int[] result = {-1};
+        JDialog d = new JDialog(this, "关闭 OpenCraft", true);
+
+        JPanel p = new JPanel();
+        p.setBackground(new Color(0x151B24));
+        p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
+        p.setBorder(new EmptyBorder(18, 20, 16, 20));
+
+        JLabel body = new JLabel("<html><body style='width:360px;color:#C6D2E2'>"
+                + "要彻底关掉启动器，还是先收进右下角的小托盘？<br><br>"
+                + "收进托盘的启动器还在后台跑，双击图标就能再打开。</body></html>");
+        body.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        p.add(body);
+        p.add(Box.createVerticalStrut(12));
+
+        final JCheckBox always = new JCheckBox("始终这样，以后不再问");
+        Glass.styleCheck(always);
+        always.setOpaque(false);
+        always.setForeground(TEXT);
+        always.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+        p.add(always);
+        p.add(Box.createVerticalStrut(14));
+
+        JPanel rowBtns = new JPanel(new GridLayout(1, 3, 8, 0));
+        rowBtns.setOpaque(false);
+        JButton quit = flatBtn("彻底关闭");
+        JButton tray = flatBtn("隐藏到小托盘");
+        tray.setForeground(GREEN);
+        JButton cancel = flatBtn("取消");
+        quit.addActionListener(e -> {
+            result[0] = 0;
+            d.dispose();
+        });
+        tray.addActionListener(e -> {
+            result[0] = 1;
+            d.dispose();
+        });
+        cancel.addActionListener(e -> {
+            result[0] = -1;
+            d.dispose();
+        });
+        rowBtns.add(quit);
+        rowBtns.add(tray);
+        rowBtns.add(cancel);
+        p.add(rowBtns);
+
+        d.setContentPane(p);
+        Chrome.decorateDialog(d, "关闭 OpenCraft");
+        d.pack();
+        d.setSize(440, p.getPreferredSize().height + 54);
+        d.setLocationRelativeTo(this);
+        d.setVisible(true);
+
+        if (result[0] >= 0 && always.isSelected()) {
+            cfg.closeAction = result[0] == 0 ? "exit" : "tray";
+            cfg.save();
+            if (closeBox != null) closeBox.setSelectedIndex(closeIndexOf(cfg.closeAction));
+            appendLog("已记住关闭行为：" + (result[0] == 0 ? "直接彻底关闭" : "隐藏到小托盘"));
+        }
+        return result[0];
+    }
+
+    private void hideToTray() {
+        boolean ok = Tray.install(this, this::restoreWindow, this::quitApp,
+                () -> SwingUtilities.invokeLater(this::checkUpdateAsync));
+        if (!ok) {
+            // 系统托盘用不了就别假装藏起来，否则窗口会凭空消失找不回来
+            appendLog("这台机器没有系统托盘，改为直接退出");
+            quitApp();
+            return;
+        }
+        setVisible(false);
+        Tray.notifyMsg("OpenCraft 还在运行", "已收进小托盘，双击图标可以重新打开。");
+    }
+
+    private void restoreWindow() {
+        SwingUtilities.invokeLater(() -> {
+            setVisible(true);
+            setExtendedState(getExtendedState() & ~java.awt.Frame.ICONIFIED);
+            toFront();
+            requestFocus();
+        });
+    }
+
+    private void quitApp() {
+        Tray.uninstall();
+        Updater.cancelActive();
+        dispose();
+        System.exit(0);
+    }
+
+    // ---------------- 网络体检 / 静默下载 ----------------
+
+    private NetProbe.Info lastProbe;
+
+    private void runAutoTune() {
+        String url = cfg.updateUrl == null || cfg.updateUrl.trim().isEmpty() ? Updater.DEFAULT_URL : cfg.updateUrl.trim();
+        NetProbe.Info info = NetProbe.probe(url);
+        lastProbe = info;
+        if (cfg.autoTune) NetProbe.apply(cfg, info);
+        cfg.save();
+        SwingUtilities.invokeLater(() -> {
+            if (dlModeBox != null) {
+                dlModeBox.setSelectedIndex("parallel".equals(info.mode) ? 1 : 0);
+                chunkSpin.setValue(info.chunkMb);
+                lineSpin.setValue(info.lines);
+                chunkSpin.setEnabled("chunk".equals(info.mode));
+                lineSpin.setEnabled(!"chunk".equals(info.mode));
+            }
+            if (netInfoLabel != null) netInfoLabel.setText(autoTuneText());
+            appendLog("网络体检：" + info.summary);
+            appendLog("　　　　　" + info.reason);
+        });
+    }
+
+    private String autoTuneText() {
+        NetProbe.Info i = lastProbe;
+        if (i != null) return "网络体检：" + i.summary;
+        return cfg.autoTune ? "网络体检：正在检测网卡与性能…" : "自动优化已关闭，按下面的设置下载";
+    }
+
+    /** 游戏退出后，若开了静默下载且云端版本更新，就悄悄下完暂存 */
+    private void maybeSilentUpdate() {
+        if (!cfg.silentDownload || silentBusy) return;
+        silentBusy = true;
+        final String url = cfg.updateUrl == null || cfg.updateUrl.trim().isEmpty() ? Updater.DEFAULT_URL : cfg.updateUrl.trim();
+        if (url.isEmpty()) { silentBusy = false; return; }
+        appendLog("静默下载已启用：检查云端版本…");
+        new Thread(() -> {
+            try {
+                SwingUtilities.invokeLater(this::startDlWatch);
+                String local = Updater.localVersion(cfg);
+                if (!Updater.takeCheckSlot(cfg)) {
+                    appendLogAsync("静默下载跳过：本小时检测额度用完了");
+                    return;
+                }
+                String remote = Updater.fetchRemoteVersion(url);
+                if (Updater.compareVersion(remote, local) <= 0) {
+                    appendLogAsync("静默下载：已是最新 v" + local);
+                    return;
+                }
+                appendLogAsync("静默下载开始：v" + local + " → v" + remote);
+                int staged = Updater.stage(cfg, remote, msg -> appendLogAsync("　" + msg));
+                int applied = Updater.applyPending(cfg);
+                boolean jar = Updater.hasPendingJar(cfg);
+                SwingUtilities.invokeLater(() -> {
+                    appendLog("静默下载完成：暂存 " + staged + " 个，落地 " + applied + " 个");
+                    refreshBuildLabel();
+                    setStatus("静默下载完成 v" + remote);
+                    Tray.notifyMsg("更新已下好",
+                            jar ? "启动器核心已就绪，下次打开时替换生效。" : "已更新到 v" + remote + "，无需重启。");
+                });
+            } catch (Downloader.CancelledException ce) {
+                appendLogAsync("静默下载被取消，进度已保留");
+            } catch (Exception e) {
+                appendLogAsync("静默下载中断：" + e.getMessage() + "（进度已保留，下次继续）");
+            } finally {
+                silentBusy = false;
+                SwingUtilities.invokeLater(this::stopDlWatch);
+            }
+        }, "silent-update").start();
+    }
+
+    private void installServer(String mc, String kind, int port, int mem, boolean eula, boolean online) {
         if (mc.isEmpty()) {
             setStatus("先填 MC 版本");
             return;
@@ -2325,8 +2711,10 @@ public final class MainWindow extends JFrame {
         new Thread(() -> {
             try {
                 vm.versionJson(mc, false);
-                Path dir = ServerManager.install(cfg, vm, mc, kind, port, new UiListener());
+                Path dir = ServerManager.install(cfg, vm, mc, kind, port, mem, eula, online, new UiListener());
                 appendLogAsync("服务端目录：" + dir);
+                appendLogAsync("双击 start.bat 启动（里面已写死 Java：" + ServerManager.javaExe(cfg) + "）");
+                if (port != 25565) appendLogAsync("端口用的是 " + port + "，客户端要改成一样的");
                 SwingUtilities.invokeLater(() -> setStatus("服务端就绪：" + dir.getFileName()));
             } catch (Exception e) {
                 appendLogAsync("服务端安装失败：" + e.getMessage());

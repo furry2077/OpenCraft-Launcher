@@ -130,6 +130,55 @@ public final class Http {
         if (p != null) p.update(data.length, data.length);
     }
 
+    /**
+     * 流式下载大文件（服务端 jar 这类几十 MB 的）：边下边写盘、边报进度，
+     * 不会把整包读进内存。失败重试 3 次。
+     */
+    public static void downloadStreaming(String url, Path dest, long expectedSize, Progress p) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "OpenCraftLauncher/1.3");
+                c.setRequestProperty("Accept-Encoding", "identity");
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) throw new IOException("HTTP " + code + " for " + url);
+                long total = c.getContentLengthLong();
+                if (total <= 0) total = expectedSize;
+                Files.createDirectories(dest.getParent());
+                long done = 0;
+                try (InputStream in = c.getInputStream();
+                     OutputStream out = Files.newOutputStream(dest)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        done += n;
+                        if (p != null) p.update(done, total);
+                    }
+                }
+                if (total > 0 && done != total) {
+                    throw new IOException("下载不完整：" + done + " / " + total + " 字节");
+                }
+                if (p != null) p.update(done, total > 0 ? total : done);
+                return;
+            } catch (IOException e) {
+                last = e;
+                try {
+                    Files.deleteIfExists(dest);
+                } catch (IOException ignored) {
+                }
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            sleep(600L * (attempt + 1));
+        }
+        throw last == null ? new IOException("download failed: " + url) : last;
+    }
+
     private static byte[] readAll(InputStream in) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream(8192);
         byte[] buf = new byte[8192];

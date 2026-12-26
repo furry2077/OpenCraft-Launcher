@@ -22,10 +22,10 @@ import java.util.zip.ZipInputStream;
 /**
  * 云端更新。
  *
- * 约定：把 update.zip / build.txt / checksum.txt 放在任意静态 HTTP(S) 站点的根目录，
- * 再到「设置 → 推送地址」里填上站点地址即可（留空则完全关闭云端更新）。
- * build.txt 里只有一个数字 = 代号码，每发布一次 +1；客户端本地也存一份代号码，
- * 两边一样就什么都不做，只有不一致才下载更新包，省流量。
+ * 约定：把 update.zip / version.txt / verify.txt 放在任意静态 HTTP(S) 站点的根目录，
+ * 再到「设置 → 云端推送更新」里填上站点地址即可（留空则完全关闭云端更新）。
+ * version.txt 里只有一个版本号（如 1.18.2），客户端本地也存一份，逐段比较，
+ * 云端不比本地新就什么都不做，只有确实更新才下载，省流量。
  *
  * 铁的规则：只允许改程序目录下的文件，绝不碰 Minecraft 数据目录
  * （versions / mods / saves / resourcepacks / shaderpacks / libraries / assets ...）。
@@ -60,7 +60,41 @@ public final class Updater {
     /** 每小时最多查 10 次代号码，省流量 */
     public static final int MAX_CHECKS_PER_HOUR = 10;
 
+    /** 当前正在跑的下载器（用于「取消下载」按钮；取消后进度保留） */
+    private static volatile Downloader activeDownloader;
+
+    /** 下载中的实时状态（速度 / 百分比 / 剩余时间），界面直接拿去显示 */
+    public static volatile String dlStat = "";
+
     private Updater() {
+    }
+
+    public static boolean isDownloading() {
+        return activeDownloader != null;
+    }
+
+    /** 取消当前下载：不删已下内容，下次接着下 */
+    public static void cancelActive() {
+        Downloader d = activeDownloader;
+        if (d != null) d.cancel();
+    }
+
+    /** 文件版 SHA-256，边读边算，不把大文件整个塞进内存 */
+    public static String sha256File(Path file) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            try (InputStream in = Files.newInputStream(file)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            }
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     // ---------------- 路径 ----------------
@@ -162,13 +196,51 @@ public final class Updater {
         }
     }
 
-    /** 站点的 checksum.txt（推送器每次推送都会重写） */
+    /** 站点的校验文档：优先读 verify.txt（新格式），没有再退回 checksum.txt（老格式） */
     public static String fetchChecksum(String baseUrl) throws IOException {
-        String u = trimSlash(baseUrl) + "/checksum.txt?t=" + System.currentTimeMillis();
-        String s = new String(get(u, 4000, 8000), StandardCharsets.UTF_8).trim();
+        String t = "";
+        try {
+            t = new String(get(trimSlash(baseUrl) + "/verify.txt?t=" + System.currentTimeMillis(), 4000, 8000),
+                    StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+        }
+        if (t.isEmpty()) {
+            t = new String(get(trimSlash(baseUrl) + "/checksum.txt?t=" + System.currentTimeMillis(), 4000, 8000),
+                    StandardCharsets.UTF_8);
+        }
+        return hexOf(t);
+    }
+
+    /** verify.txt 里记录的包大小；没有就返回 -1（老站点只认 checksum） */
+    public static long fetchExpectSize(String baseUrl) {
+        try {
+            String t = new String(get(trimSlash(baseUrl) + "/verify.txt?t=" + System.currentTimeMillis(), 4000, 6000),
+                    StandardCharsets.UTF_8);
+            for (String line : t.split("\\r?\\n")) {
+                String s = line.trim();
+                int eq = s.indexOf('=');
+                if (eq > 0 && s.substring(0, eq).trim().equalsIgnoreCase("size")) {
+                    String v = s.substring(eq + 1).replaceAll("[^0-9]", "");
+                    if (!v.isEmpty()) return Long.parseLong(v);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
+    }
+
+    /** 从一堆键值/纯文本里挑出 64 位十六进制；verify.txt 里带 sha256=… 前缀 */
+    private static String hexOf(String s) {
+        String picked = "";
+        for (String line : s.split("\\r?\\n")) {
+            String t = line.trim();
+            int eq = t.indexOf('=');
+            if (eq > 0 && t.substring(0, eq).trim().equalsIgnoreCase("sha256")) picked = t.substring(eq + 1);
+        }
+        if (picked.isEmpty()) picked = s;
         StringBuilder hex = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
+        for (int i = 0; i < picked.length(); i++) {
+            char ch = picked.charAt(i);
             if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) hex.append(ch);
         }
         return hex.toString().toLowerCase(Locale.ROOT);
@@ -189,60 +261,149 @@ public final class Updater {
         }
     }
 
-    // ---------------- 代号码 ----------------
+    // ---------------- 版本号 ----------------
 
-    public static int localBuild(Config cfg) {
+    /**
+     * 本地版本号。没有文件时返回 0.0.0；老客户端留下的纯数字 build（如 "1"）
+     * 会被规范成 1.0.0，保证升级到新体系时不会误判。
+     */
+    public static String localVersion(Config cfg) {
         try {
             Path f = buildFile(cfg);
             if (Files.exists(f)) {
                 String s = new String(Files.readAllBytes(f), StandardCharsets.UTF_8).trim();
-                return Integer.parseInt(s.replaceAll("[^0-9]", ""));
+                if (!s.isEmpty()) return normalizeVersion(s);
             }
         } catch (Exception ignored) {
         }
+        return "0.0.0";
+    }
+
+    /** 把 "1" / "1.19" / "v1.19.0" / "1.19.0.3" 统一成 x.y.z */
+    public static String normalizeVersion(String raw) {
+        if (raw == null) return "0.0.0";
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("v")) s = s.substring(1);
+        StringBuilder num = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isDigit(c) || c == '.') num.append(c);
+        }
+        if (num.length() == 0) return "0.0.0";
+        int[] v = versionParts(num.toString());
+        return v[0] + "." + v[1] + "." + v[2];
+    }
+
+    /** a 比 b 新返回正数，一样返回 0 */
+    public static int compareVersion(String a, String b) {
+        int[] x = versionParts(a), y = versionParts(b);
+        for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] - y[i];
         return 0;
     }
 
-    private static void writeLocalBuild(Config cfg, int build) {
+    private static int[] versionParts(String s) {
+        int[] v = new int[3];
+        String[] p = s.replaceAll("[^0-9.]", "").split("\\.");
+        for (int i = 0; i < 3 && i < p.length; i++) {
+            try {
+                v[i] = Integer.parseInt(p[i]);
+            } catch (Exception ignored) {
+            }
+        }
+        return v;
+    }
+
+    private static void writeLocalVersion(Config cfg, String version) {
         try {
             Files.createDirectories(buildFile(cfg).getParent());
-            Files.write(buildFile(cfg), String.valueOf(build).getBytes(StandardCharsets.UTF_8));
+            Files.write(buildFile(cfg), normalizeVersion(version).getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {
         }
     }
 
-    /** 读远端 build.txt；失败抛异常（界面里静默处理） */
-    public static int fetchRemoteBuild(String baseUrl) throws IOException {
-        String u = trimSlash(baseUrl) + "/build.txt?t=" + System.currentTimeMillis();
-        byte[] b = get(u, 4000, 6000);
-        String s = new String(b, StandardCharsets.UTF_8).trim();
-        s = s.replaceAll("[^0-9]", "");
-        if (s.isEmpty()) throw new IOException("build.txt 内容无效");
-        return Integer.parseInt(s);
+    /**
+     * 读远端版本号：优先 version.txt，没有就退回 build.txt（兼容老站点）。
+     * 失败抛异常（界面里静默处理）。
+     */
+    public static String fetchRemoteVersion(String baseUrl) throws IOException {
+        String v = fetchSmallText(baseUrl, "version.txt");
+        if (!v.isEmpty()) return normalizeVersion(v);
+        String b = fetchSmallText(baseUrl, "build.txt");
+        if (b.isEmpty()) throw new IOException("站点上没有 version.txt / build.txt");
+        return normalizeVersion(b);
+    }
+
+    private static String fetchSmallText(String baseUrl, String name) {
+        try {
+            String u = trimSlash(baseUrl) + "/" + name + "?t=" + System.currentTimeMillis();
+            byte[] b = get(u, 4000, 6000);
+            return new String(b, StandardCharsets.UTF_8).trim();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     // ---------------- 下载与暂存 ----------------
 
     /**
      * 下载 update.zip 并按清单解压到 update-pending。
+     * 下载走 Downloader：断点续传 + 分块 / 多线程，中断时进度留在 update-cache 里。
      * @return 暂存的文件数量
      */
-    public static int stage(Config cfg, int remoteBuild, Log log) throws IOException {
+    public static int stage(Config cfg, String remoteVersion, Log log) throws IOException {
         Path cache = cacheDir(cfg);
         Files.createDirectories(cache);
         Path zip = cache.resolve("update.zip");
         String u = trimSlash(cfg.updateUrl) + "/update.zip?t=" + System.currentTimeMillis();
         say(log, "正在下载推送包…");
-        byte[] data = get(u, 10000, 120000);
-        // 先校验再落盘：站点上的 checksum.txt 是推送器部署时算的 SHA-256
+
+        Downloader d = new Downloader();
+        activeDownloader = d;
+        final Downloader.Meter meter = new Downloader.Meter();
+        final long[] lastSpeedLog = {0};
+        try {
+            final int[] lastPct = {-1};
+            d.fetch(cfg, u, zip, (done, total, note) -> {
+                String stat = meter.tick(done, total);
+                dlStat = stat;
+                if (note != null && !note.isEmpty()) {
+                    say(log, note);
+                }
+                long now = System.currentTimeMillis();
+                boolean byPct = total > 0 && (int) (done * 100 / total) / 5 != lastPct[0] / 5;
+                boolean byTime = now - lastSpeedLog[0] > 1000;
+                if (byPct || byTime) {
+                    if (total > 0) lastPct[0] = (int) (done * 100 / total);
+                    lastSpeedLog[0] = now;
+                    say(log, "下载中 " + stat);
+                }
+            });
+        } finally {
+            activeDownloader = null;
+            dlStat = "";
+        }
+
+        long actualSize = Files.size(zip);
+
+        // 第一步：先比文件大小（最快，能挡住绝大多数传输错误）
+        long expectSize = fetchExpectSize(cfg.updateUrl);
+        if (expectSize > 0 && expectSize != actualSize) {
+            Files.deleteIfExists(zip);
+            Files.deleteIfExists(zip.resolveSibling("update.zip.state"));
+            throw new IOException("下载的包大小不对：应为 " + expectSize + " 字节，实际 " + actualSize + " 字节。已删掉，下次会重下");
+        }
+
+        // 第二步：再比 SHA-256（校验文档是发布时压缩后算的）
         String expect = fetchChecksum(cfg.updateUrl);
-        String actual = sha256(data);
+        String actual = sha256File(zip);
         if (expect.length() == 64 && !expect.equals(actual)) {
+            Files.deleteIfExists(zip);
+            Files.deleteIfExists(zip.resolveSibling("update.zip.state"));
             throw new IntegrityException("推送包校验不一致：\n站点 " + expect.substring(0, 16) + "…\n实际 " + actual.substring(0, 16) + "…");
         }
-        say(log, "校验通过 SHA-256 " + actual.substring(0, 16) + "…");
-        Files.write(zip, data);
-        say(log, "下载完成 " + (data.length / 1024) + " KB，开始解包");
+        say(log, "校验通过：大小 " + actualSize + " 字节，SHA-256 " + actual.substring(0, 16) + "…");
+        long size = actualSize;
+        say(log, "下载完成 " + Downloader.human(size) + "，开始解包");
 
         Path stageDir = cache.resolve("stage");
         deleteTree(stageDir);
@@ -269,7 +430,7 @@ public final class Updater {
             say(log, "已暂存 " + rel);
         }
         Files.write(pending.resolve("pending-build.txt"),
-                String.valueOf(remoteBuild).getBytes(StandardCharsets.UTF_8));
+                normalizeVersion(remoteVersion).getBytes(StandardCharsets.UTF_8));
         return ok;
     }
 
@@ -302,7 +463,7 @@ public final class Updater {
             Path bf = pending.resolve("pending-build.txt");
             if (Files.exists(bf) && (ok > 0 || hasPendingJar(cfg))) {
                 String s = new String(Files.readAllBytes(bf), StandardCharsets.UTF_8).trim();
-                writeLocalBuild(cfg, Integer.parseInt(s.replaceAll("[^0-9]", "")));
+                writeLocalVersion(cfg, s);
                 Files.deleteIfExists(bf);
             }
         } catch (Exception ignored) {

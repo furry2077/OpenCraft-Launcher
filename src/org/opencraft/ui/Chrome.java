@@ -164,9 +164,7 @@ public final class Chrome {
             if (tip != null) setToolTipText(tip);
             addActionListener(e -> {
                 if (kind == CLOSE) {
-                    if (win instanceof JFrame && ((JFrame) win).getDefaultCloseOperation() == JFrame.EXIT_ON_CLOSE) {
-                        System.exit(0);
-                    }
+                    // 统一交给窗口自己的 WindowListener 处理：彻底关闭 / 藏到小托盘 / 先问一句
                     win.dispatchEvent(new java.awt.event.WindowEvent(win, java.awt.event.WindowEvent.WINDOW_CLOSING));
                 } else if (kind == MIN) {
                     win.setVisible(false);

@@ -36,16 +36,16 @@ public final class Main {
     private static void consoleUpdate(Config cfg) {
         try {
             if (cfg.updateUrl != null && !cfg.updateUrl.trim().isEmpty()) { /* 用配置里的地址 */ }
-            int remote = Updater.fetchRemoteBuild(cfg.updateUrl);
-            int local = Updater.localBuild(cfg);
-            System.out.println("[本地代号码] " + local + "   [云端代号码] " + remote);
-            if (remote == local) {
+            String remote = Updater.fetchRemoteVersion(cfg.updateUrl);
+            String local = Updater.localVersion(cfg);
+            System.out.println("[本地版本] v" + local + "   [云端版本] v" + remote);
+            if (Updater.compareVersion(remote, local) <= 0) {
                 System.out.println("[结论] 已是最新，无需更新");
                 return;
             }
             int n = Updater.stage(cfg, remote, System.out::println);
             int applied = Updater.applyPending(cfg);
-            System.out.println("[暂存] " + n + " 个文件，[落地] " + applied + " 个，代号码写入 " + remote);
+            System.out.println("[暂存] " + n + " 个文件，[落地] " + applied + " 个，版本号写入 v" + remote);
             System.out.println("[提示] 启动器 core jar 需要重启 exe 才会替换：" + Updater.pendingJar(cfg));
         } catch (Throwable t) {
             System.out.println("[更新失败] " + t);

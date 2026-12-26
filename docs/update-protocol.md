@@ -1,19 +1,39 @@
 # 云端更新协议
 
 OpenCraft 的更新不走任何中心服务器，只认一个**能放静态文件的 HTTP(S) 目录**。
-你可以用 Nginx、对象存储、GitHub Pages、内网穿透、甚至一个自己写的小服务挂上去；协议只有三个文件。
+你可以用 Nginx、对象存储、GitHub Pages、甚至自己写的小服务挂上去。
 
-## 一、站点上的三个文件
+## 一、站点上的文件
 
-| 文件 | 内容 | 说明 |
+| 文件 | 内容 | 必需 |
 |---|---|---|
-| `build.txt` | 一个整数，如 `17` | **代号码**。每发布一次 +1。客户端只比这个数字，相等就什么都不做 |
-| `update.zip` | 更新包 | 客户端只在代号码不一致时才下载它 |
-| `checksum.txt` | `update.zip` 的 SHA-256，小写十六进制 | 下载完成先比这个值，不一致就中止，一个文件都不替换 |
+| `version.txt` | 版本号，如 `1.18.2` | ✅ 新版客户端读它 |
+| `update.zip` | 更新包 | ✅ |
+| `verify.txt` | 校验文档：包大小 + SHA-256 | ✅（推荐） |
+| `checksum.txt` | 只写 SHA-256，老格式兼容 | 可选 |
 
-任何一个文件缺失或读不到，更新流程就停在“云端推送未连接”，不会影响正常启动游戏。
+`verify.txt` 是一个简单的键值文本，客户端会从中挑出 `size` 和 `sha256`：
 
-## 二、`update.zip` 的结构
+```
+version=1.18.2
+file=update.zip
+size=2183249
+sha256=442f3052a1e3...f1d1
+```
+
+只给 `checksum.txt` 也能工作（老站点格式），但拿不到大小时就只能靠 SHA-256 一项校验。
+
+## 二、版本号怎么比
+
+客户端把云端版本号存在本地（`remote-build.txt`），跟自己的版本号**逐段按数字比较**：
+
+- 云端 `1.18.2` vs 本地 `1.18.1` → 云端更新，提示更新
+- 云端 `1.18.1` vs 本地 `1.18.1` → 相等，什么都不做，不下载任何东西
+- 云端 `1.18.0` vs 本地 `1.18.1` → 云端更旧，同样什么都不做
+
+想跨大版本可直接把 `version.txt` 改成 `1.19.0`。
+
+## 三、`update.zip` 的结构
 
 ```
 update.zip
@@ -25,26 +45,14 @@ update.zip
 
 `更新说明.txt`：
 
-- 一行一条或逗号分隔都行（`,` `，` `;` `；` 和换行都当分隔符）
+- 一行一条，或用 `,` `，` `;` `；` 分隔都行
 - 行首 `#` 是注释
-- 一律写**相对路径**，相对于程序目录（默认 `D:\CCTV2007`）；不许写盘符、不许 `../`
+- 一律写**相对路径**（相对于程序目录，默认 `D:\CCTV2007`）；不许写盘符、不许 `../`
 - 没在清单里出现的文件一律不动
 
-例：
+## 四、客户端绝不写入的路径
 
-```
-# 只换启动器本体
-OpenCraftLauncher.jar
-
-# 换多个文件
-OpenCraftLauncher.jar
-icons/app256.png
-README.md
-```
-
-## 三、客户端绝不写入的路径
-
-清单里就算写了也会被丢掉：
+清单里写了也会被丢掉：
 
 ```
 minecraft/ versions/ mods/ saves/ resourcepacks/ shaderpacks/ shaders/
@@ -54,27 +62,29 @@ config/ options.txt launcher.properties update-pending/ update-cache/ .opencraft
 
 已下载的游戏版本、模组、光影、资源包、存档、设置 100% 不会被更新覆盖。
 
-## 四、客户端的两条硬规则
+## 五、客户端的硬规则
 
-1. **限流**：每小时最多查 10 次代号码（计数落在程序目录的 `update-check-rate.txt`，格式 `yyyyMMddHH|次数`），超额就等整点后额度刷新，用来省流量。
-2. **校验**：下载完 `update.zip` 立刻和 `checksum.txt` 比 SHA-256；不一致就中止、不替换任何文件，并且**只警告一次**（之后静默，直到校验恢复正常）。
+1. **限流**：每小时最多查 10 次版本号（计数在程序目录的 `update-check-rate.txt`，格式 `yyyyMMddHH|次数`），超额等下个小时额度刷新。
+2. **校验**：下载完先比大小、再比 SHA-256，两项都对才解压；不对就删半成品、清断点状态、中止本次更新，一个文件都不替换。
+3. **断点续传**：下载块状态写在 `update-cache\update.zip.state`；站点文件的 ETag 与总长度没变就续传，变了整包重下。
 
-## 五、jar 为什么要“重启”
+## 六、jar 为什么要“重启”
 
 `OpenCraftLauncher.jar` 是正在运行的启动器本体，Windows 不允许覆盖正在使用的文件。
-所以它会被暂存到程序目录的 `update-pending\`，下次双击 `OpenCraft.exe` 时由引导器先替换再启动。
+所以它先进 `update-pending\`，下次双击 `OpenCraft.exe` 时由引导器先替换再启动。
 除 jar 以外的文件（图标、文档等）立即替换、立即生效。
 
-## 六、发布一次的最简流程
+## 七、发布一次的最简流程
 
 1. 改代码 → 构建出新的 `OpenCraftLauncher.jar`
-2. 写 `更新说明.txt`，把要换的文件和 jar 一起打进 `update.zip`
-3. `checksum.txt` 写 `update.zip` 的 SHA-256：`sha256sum update.zip` / `Get-FileHash update.zip -Algorithm SHA256`
-4. `build.txt` 里数字 +1
+2. 写 `更新说明.txt`，把要换的文件和 jar 一起打成 `update.zip`
+3. 算 SHA-256 与字节数，写进 `verify.txt`
+   `sha256sum update.zip` / `Get-FileHash update.zip -Algorithm SHA256`
+4. `version.txt` 改成新版本号
 5. 三个文件丢到站点根目录（覆盖旧的），保持一直可访问
-6. 客户端下次启动就会看到新代号码并询问是否更新
+6. 客户端下次启动就会看到新版本号并询问是否更新
 
-## 七、命令行自检
+## 八、命令行自检
 
 ```bash
 java -jar OpenCraftLauncher.jar update   # 走一遍检查 + 下载 + 校验
@@ -82,11 +92,12 @@ java -jar OpenCraftLauncher.jar list     # 列出已装版本
 java -jar OpenCraftLauncher.jar launch 1.21.1
 ```
 
-## 八、排错
+## 九、排错
 
 | 现象 | 原因 |
 |---|---|
-| 一直不提示更新 | 代号码一致；或本小时已经 10/10 用完额度；或设置里的推送地址为空 |
-| 提示“校验失败” | 站点上的 zip 和 `checksum.txt` 不是同一次发布的，重新发一遍 |
+| 一直不提示更新 | 版本号不比本地新；或本小时 10/10 用完额度；或设置里推送地址为空 |
+| 提示校验失败 | 站点上的 zip 和 `verify.txt` 不是同一次发布的，重新发一遍 |
 | 提示“云端推送未连接” | 地址写错、站点没开、http/https 不匹配、证书不被信任 |
+| 下载卡住不前 | 站点不支持 Range / 206（分块与多线程都需要），换成支持分段的静态服务 |
 | 更新后界面没变 | jar 进了 `update-pending`，需要重启 exe |
