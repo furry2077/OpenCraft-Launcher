@@ -1,0 +1,26 @@
+# 构建产物
+/build/
+/out/
+OpenCraftLauncher.jar
+OpenCraftLauncher.jar.bak
+OpenCraft.exe
+
+# IDE
+/.idea/
+/*.iml
+/.vscode/
+/.settings/
+/.classpath
+/.project
+
+# 系统垃圾
+Thumbs.db
+.DS_Store
+
+# 本机运行时残留（正常不该进仓库）
+/update-cache/
+/update-pending/
+/update-check-rate.txt
+/remote-build.txt
+/integrity-warned.txt
+*.log
